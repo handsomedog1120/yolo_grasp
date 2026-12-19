@@ -108,6 +108,14 @@ def parse_args():
                         help="obb: 检测框 + 深度最小外接矩形直接估角（默认，稳定）；graspnet: 6D 抓取网络")
     parser.add_argument("--obb-min-points", type=int, default=40,
                         help="OBB 后端单个目标所需的最少有效深度点")
+    parser.add_argument("--no-j6", action="store_true",
+                        help="不显示 J6 建议角（默认显示，桌面上只需转 J6 对齐开口方向）")
+    parser.add_argument("--j6-sign", type=int, default=-1, choices=(-1, 1),
+                        help="J6 正方向与图像角度正方向的关系，标定一次：J6 加 0.2rad 看 theta 变化方向")
+    parser.add_argument("--j6-ref-deg", type=float, default=0.0,
+                        help="夹爪开口与物体对齐时的 J6 角度（度），作为标定参考点")
+    parser.add_argument("--j6-theta-ref-deg", type=float, default=0.0,
+                        help="上述对齐时刻画面上的 theta（度）")
     return parser.parse_args(rospy.myargv()[1:])
 
 
@@ -616,6 +624,13 @@ class GraspAngleNode(object):
                 inplane = float(np.degrees(np.arctan2(v1 - v0, u1 - u0)) % 180.0)
         return inplane, tilt, yaw, pitch, approach, finger
 
+    def j6_suggestion(self, theta_deg):
+        """桌面抓取建议的 J6 角（度）：平行夹爪只需绕工具轴转，开口方向按 mod 180° 对齐。"""
+        if self.args.no_j6:
+            return None
+        diff = (theta_deg - self.args.j6_theta_ref_deg + 90.0) % 180.0 - 90.0
+        return float(self.args.j6_ref_deg + self.args.j6_sign * diff)
+
     # ---------------- drawing ----------------
     def draw_gripper(self, image, translation, rotation, width, color,
                      fx, fy, cx, cy):
@@ -721,6 +736,16 @@ class GraspAngleNode(object):
                     text_y = int(max(cy_img - 12, 30 + text_h))
                     cv2.putText(vis, text, (text_x, text_y),
                                 font, scale, color, 2, cv2.LINE_AA)
+                    j6_deg = self.j6_suggestion(yaw) if inplane is not None else None
+                    if j6_deg is not None:
+                        j6_text = "J6=%.1fdeg" % j6_deg
+                        (j6_w, j6_h), _ = cv2.getTextSize(j6_text, font, scale, 2)
+                        j6_x = int(min(cx_img + 8, color_w - j6_w - 6))
+                        j6_y = text_y - text_h - 6
+                        if j6_y < 30 + j6_h:
+                            j6_y = min(text_y + text_h + 6, color_h - 6)
+                        cv2.putText(vis, j6_text, (j6_x, j6_y),
+                                    font, scale, color, 2, cv2.LINE_AA)
                 info.append((cls_id, yaw, pitch, tilt, score, translation, rotation))
 
         # Header
