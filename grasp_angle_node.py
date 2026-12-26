@@ -108,6 +108,10 @@ def parse_args():
                         help="obb: 检测框 + 深度最小外接矩形直接估角（默认，稳定）；graspnet: 6D 抓取网络")
     parser.add_argument("--obb-min-points", type=int, default=40,
                         help="OBB 后端单个目标所需的最少有效深度点")
+    parser.add_argument("--obb-aspect-min", type=float, default=1.15,
+                        help="长短轴比低于此值视为方向简并(方/圆形), 锁定上帧角度不更新")
+    parser.add_argument("--obb-angle-beta", type=float, default=0.3,
+                        help="OBB 角度 EMA 新值权重(0~1), 越小越稳但跟随越慢")
     parser.add_argument("--no-j6", action="store_true",
                         help="不显示 J6 建议角（默认显示，桌面上只需转 J6 对齐开口方向）")
     parser.add_argument("--j6-sign", type=int, default=-1, choices=(-1, 1),
@@ -291,6 +295,8 @@ class GraspAngleNode(object):
         self.backend = args.backend
         self.tracks = []
         self.track_lock = threading.Lock()
+        # ★ OBB 角度状态: 按"同类+检测框中心最近邻"关联上帧, 做 mod-180 EMA + 简并锁定
+        self._obb_tracks = []   # [{cls, cx, cy, theta, stamp}]
         self.color_bgr = None
         self.last_elapsed = 0.0
         self.last_stream_time = 0.0
@@ -488,6 +494,42 @@ class GraspAngleNode(object):
         cos = (np.trace(r1.T @ r2) - 1.0) * 0.5
         return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
 
+    def _smooth_obb_angle(self, cls_id, cx, cy, box_diag, theta_raw, aspect, now):
+        """OBB 角度稳定化: 与上帧同目标角度做 mod-180 EMA, 方/圆形(长短轴比≈1)锁定上帧角.
+
+        开口方向 mod 180 等价, 因此把差值 wrap 到 [-90,90) 再插值, 避免 0/180 边界跳变;
+        简并帧不更新角度(方向本就无意义), 只更新关联中心, 从根上消除 90° 跳变。
+        返回平滑后的角度(度, [0,180))。"""
+        limit = max(60.0, 0.7 * box_diag)
+        best = None
+        for rec in self._obb_tracks:
+            if rec["cls"] != cls_id:
+                continue
+            d = math.hypot(cx - rec["cx"], cy - rec["cy"])
+            if d <= limit and (best is None or d < best[0]):
+                best = (d, rec)
+        if best is None:
+            rec = {"cls": cls_id, "cx": cx, "cy": cy, "theta": theta_raw, "stamp": now}
+            self._obb_tracks.append(rec)
+            return theta_raw
+        rec = best[1]
+        rec["cx"], rec["cy"], rec["stamp"] = cx, cy, now
+        if aspect < self.args.obb_aspect_min:
+            # 简并: 方向不可靠, 锁定上帧角, 不更新
+            return rec["theta"]
+        diff = (theta_raw - rec["theta"] + 90.0) % 180.0 - 90.0
+        # 单帧跳变 >75° 视为长短轴交换/检测异常, 锁定不更新(桌面目标帧间不可能转这么多)。
+        # 90° 交换恰在 mod-180 wrap 边界, 仅靠 EMA 压不住, 必须显式丢弃。
+        if abs(diff) > 75.0:
+            return rec["theta"]
+        beta = float(np.clip(self.args.obb_angle_beta, 0.0, 1.0))
+        rec["theta"] = float((rec["theta"] + beta * diff) % 180.0)
+        return rec["theta"]
+
+    def _prune_obb_tracks(self, now):
+        self._obb_tracks = [r for r in self._obb_tracks
+                            if now - r["stamp"] <= self.args.hold_time]
+
     def _smooth_into(self, track, rotation, translation, width, score):
         a = self.alpha
         track.rotation = self._orthonormalize(a * track.rotation + (1.0 - a) * rotation)
@@ -525,6 +567,14 @@ class GraspAngleNode(object):
 
     def _consume_grasp(self, track, rotation, translation, width, score, now):
         """把一帧新抓取并入 track：一致则 EMA 平滑，不一致则先挂起等连续确认。"""
+        # ★ 开口轴 mod-180 对齐: 开口方向无正反, 若新方向与 track 当前方向点积为负,
+        #   翻转新 rotation 的 finger/normal 列(等价表示), 保证帧间方向连续。
+        #   否则 minAreaRect 的 180° 翻转会让 _rotation_diff_deg=180° 而误判为"不同抓取",
+        #   反复进 pending 造成角度抖动; EMA 对 180° 翻转矩阵插值也会趋于奇异。
+        if float(np.dot(track.rotation[:, 1], rotation[:, 1])) < 0.0:
+            rotation = rotation.copy()
+            rotation[:, 1] *= -1.0
+            rotation[:, 2] *= -1.0
         rot_diff = self._rotation_diff_deg(track.rotation, rotation)
         pos_diff = float(np.linalg.norm(translation - track.translation))
         if rot_diff <= self.args.switch_rot_deg and pos_diff <= self.args.switch_pos_m:
@@ -905,6 +955,17 @@ class GraspAngleNode(object):
             short_dir = edge / max(float(np.linalg.norm(edge)), 1e-6)
             long_px = max(lengths)
 
+            # ★ 角度稳定化: 原始短轴角 → mod-180 EMA; 方/圆形(长短轴比≈1)锁定上帧角。
+            #   开口方向 mod 180 等价, 在标量角空间平滑可避免 minAreaRect 的 90°/180° 跳变。
+            theta_raw = float(np.degrees(math.atan2(short_dir[1], short_dir[0])) % 180.0)
+            aspect = long_px / max(short_px, 1e-6)
+            det_cx, det_cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+            box_diag = math.hypot(x2 - x1, y2 - y1)
+            theta = self._smooth_obb_angle(cls_id, det_cx, det_cy, box_diag,
+                                           theta_raw, aspect, time.monotonic())
+            short_dir = np.array([math.cos(math.radians(theta)),
+                                  math.sin(math.radians(theta))], dtype=np.float64)
+
             center_uv = np.asarray(rect[0], dtype=np.float64)
             span_px = short_px
             refined = self._refine_grasp_line(pixels_2d, center_uv, short_dir, long_px)
@@ -999,6 +1060,7 @@ class GraspAngleNode(object):
         now = time.monotonic()
         with self.track_lock:
             self.update_tracks(detections, detection_grasps, now)
+            self._prune_obb_tracks(now)
             snapshot = [t.snapshot() for t in self.tracks]
         self.last_elapsed = elapsed
         header = self.color_msg.header if self.color_msg is not None else None
